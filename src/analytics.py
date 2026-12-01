@@ -8,6 +8,26 @@ from database import DEFAULT_DB_PATH, LEGACY_JSON_PATH, get_connection, initiali
 
 
 class ClinicAnalytics:
+    def wiecejniz1op(self):
+        connection = get_connection(self.db_path)
+        try:
+            rows = connection.execute("""
+                                      SELECT p.patient_id,
+                                             p.name,
+                                             p.species,
+                                             p.owner_phone,
+                                             COUNT(v.visit_id) AS liczba_operacji
+                                      FROM patients AS p
+                                               JOIN medical_visits AS v ON v.patient_id = p.patient_id
+                                      WHERE v.diagnosis LIKE ?
+                                      GROUP BY p.patient_id, p.name, p.species, p.owner_phone
+                                      HAVING COUNT(v.visit_id) > 1
+                                      ORDER BY liczba_operacji DESC
+                                      """, ("%operacja%",)).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            connection.close()
+
     def __init__(self, db_path=DEFAULT_DB_PATH, legacy_path=LEGACY_JSON_PATH):
         self.db_path = db_path
         initialize_schema(db_path, legacy_path)

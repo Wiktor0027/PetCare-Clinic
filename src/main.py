@@ -13,6 +13,8 @@ from validators import get_int_input, get_non_empty_string, get_float_input
 from models import showCats, CATEGORIES, MAX_PRICE, CLASS_BY_ID
 from patient_repository import PatientRepository, display_patient
 from analytics import ClinicAnalytics, format_table
+from database import initialize_schema
+from worker import VaccinationReminderWorker
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 EXPORT_PATH = Path(__file__).resolve().parent / "zabiegi.csv"
@@ -233,12 +235,19 @@ def print_menu():
     print("-" * 40)
 
 def main():
-    # Nieskończona pętla menu CLI
-    running = True
-    while running:
-        print_menu()
-        user_choice = get_int_input("\nWprowadź swój wybór [0-13]: ", 0, 13)
-        running = handle_menu_choice(user_choice)
+    initialize_schema()
+    reminder_worker = VaccinationReminderWorker.from_sqlite()
+    reminder_worker.start()
+    try:
+        running = True
+        while running:
+            for reminder in reminder_worker.drain_alerts():
+                print(f"\n[PRZYPOMNIENIE] {reminder['message']}")
+            print_menu()
+            user_choice = get_int_input("\nWprowadź swój wybór [0-13]: ", 0, 13)
+            running = handle_menu_choice(user_choice)
+    finally:
+        reminder_worker.stop()
 
 
 # Zapobiega samowolnemu uruchomieniu funkcji main() przy imporcie
