@@ -34,6 +34,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future
 from contextlib import contextmanager
 
 from database import DEFAULT_DB_PATH, get_connection
@@ -60,7 +61,8 @@ class BatchWriter:
     handler(connection, items) wykonuje zapisy dla listy elementów na podanym
     połączeniu. Nie wywołuje commit/rollback - transakcją zarządza BatchWriter
     (cała paczka albo nic), dzięki czemu handler może zgłosić wyjątek, a paczka
-    zostanie wycofana.
+    zostanie wycofana. Jeśli handler zwraca listę wyników (po jednym na element,
+    w tej samej kolejności), trafiają one do Future z submit_future().
     """
 
     def __init__(
@@ -130,12 +132,26 @@ class BatchWriter:
         Po przekroczeniu timeout zgłasza queue.Full. Po close() zgłasza
         WriterClosedError. Bezpieczne dla wielu producentów naraz.
         """
+        self._enqueue(item, None, timeout)
+
+    def submit_future(self, item, timeout=None):
+        """Jak submit(), ale zwraca Future z wynikiem handlera dla tego elementu.
+
+        Future rozwiązuje się DOPIERO po commicie paczki: future.result() zwraca
+        wynik (np. ID wiersza) albo zgłasza wyjątek zapisu. Zawsze podawaj
+        timeout w result(), żeby nie czekać w nieskończoność.
+        """
+        future = Future()
+        self._enqueue(item, future, timeout)
+        return future
+
+    def _enqueue(self, item, future, timeout):
         with self._gate:
             if self._closed or not self._started:
                 raise WriterClosedError("Zapis nie przyjmuje nowych elementów.")
             self._inflight += 1
         try:
-            self._queue.put(item, timeout=timeout)
+            self._queue.put((item, future), timeout=timeout)
         finally:
             with self._gate:
                 self._inflight -= 1
@@ -234,38 +250,49 @@ class BatchWriter:
     def _flush(self, batch):
         if not batch:
             return
-        items = list(batch)
+        jobs = list(batch)  # (element, Future albo None)
+        items = [item for item, _ in jobs]
         try:
             try:
-                self._write_with_retry(items)
+                results = self._write_with_retry(items)
                 self._count(written=len(items))
+                self._resolve(jobs, results)
             except Exception as error:
-                if len(items) == 1:
-                    self._dead_letter(items[0], error)
+                if len(jobs) == 1:
+                    self._dead_letter(items[0], error, jobs[0][1])
                 else:
                     logger.warning("Paczka %d elementów nie przeszła (%s) - zapis pojedynczo.",
-                                   len(items), error)
-                    self._write_individually(items)
+                                   len(jobs), error)
+                    self._write_individually(jobs)
         finally:
             batch.clear()
-            for _ in items:
+            for _ in jobs:
                 self._queue.task_done()
 
-    def _write_individually(self, items):
-        for item in items:
+    @staticmethod
+    def _resolve(jobs, results):
+        """Przekaż wyniki handlera do Future (po commicie)."""
+        usable = isinstance(results, (list, tuple)) and len(results) == len(jobs)
+        for index, (_, future) in enumerate(jobs):
+            if future is not None and not future.done():
+                future.set_result(results[index] if usable else None)
+
+    def _write_individually(self, jobs):
+        for item, future in jobs:
             try:
-                self._write_with_retry([item])
+                results = self._write_with_retry([item])
                 self._count(written=1)
+                self._resolve([(item, future)], results)
             except Exception as error:
-                self._dead_letter(item, error)
+                self._dead_letter(item, error, future)
 
     def _write_with_retry(self, items):
         for attempt in range(self._max_retries + 1):
             try:
                 with self._db_lock:
                     with self._connection:  # commit przy sukcesie, rollback przy wyjątku
-                        self._handler(self._connection, items)
-                return
+                        result = self._handler(self._connection, items)
+                return result  # dopiero po commicie
             except sqlite3.OperationalError as error:
                 if not is_lock_error(error) or attempt == self._max_retries:
                     raise
@@ -274,7 +301,9 @@ class BatchWriter:
                 delay = min(self._retry_delay * (2 ** attempt), 2.0)
                 time.sleep(delay + random.uniform(0, delay / 2))
 
-    def _dead_letter(self, item, error):
+    def _dead_letter(self, item, error, future=None):
+        if future is not None and not future.done():
+            future.set_exception(error)
         self._count(failed=1)
         self.failed.append((item, f"{type(error).__name__}: {error}"))
         logger.error("Nie zapisano elementu %r: %s", item, error)

@@ -152,6 +152,30 @@ def test_consumer_survives_unexpected_exception():
         assert stats["written"] == 12 and count(db) == 12
 
 
+def test_submit_future_returns_ids_and_errors():
+    with tempfile.TemporaryDirectory() as folder:
+        db = make_db(folder)
+        with BatchWriter(insert_patients, db, consumers=2, batch_size=10,
+                         batch_timeout=0.05) as writer:
+            good = [writer.submit_future(patient(i)) for i in range(5)]
+            bad = writer.submit_future(patient(99, "Ptak"))
+            more = writer.submit_future(patient(100))
+            ids = [f.result(timeout=5) for f in good + [more]]
+            try:
+                bad.result(timeout=5)
+                assert False, "zły rekord powinien zgłosić wyjątek"
+            except sqlite3.IntegrityError:
+                pass
+        assert len(set(ids)) == 6 and all(isinstance(i, int) for i in ids)
+        connection = get_connection(db)
+        try:  # ID z Future wskazuje faktycznie zapisany wiersz
+            name = connection.execute("SELECT name FROM patients WHERE patient_id = ?",
+                                      (ids[0],)).fetchone()[0]
+        finally:
+            connection.close()
+        assert name == "P0" and count(db) == 6
+
+
 def test_import_patients_end_to_end():
     with tempfile.TemporaryDirectory() as folder:
         db = make_db(folder)
@@ -176,6 +200,7 @@ if __name__ == "__main__":
         test_database_is_locked_is_retried,
         test_poison_record_is_isolated,
         test_consumer_survives_unexpected_exception,
+        test_submit_future_returns_ids_and_errors,
         test_import_patients_end_to_end,
     ]
     for test in tests:

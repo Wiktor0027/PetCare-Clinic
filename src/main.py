@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import date
 import logging
+import queue
 import sqlite3
 
 from services import display_items
@@ -17,12 +18,14 @@ from analytics import ClinicAnalytics, format_table
 from database import initialize_schema
 from worker import VaccinationReminderWorker
 from patient_import import import_patients
+from patient_repository import insert_patients
+from write_pipeline import BatchWriter, WriterClosedError
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 EXPORT_PATH = Path(__file__).resolve().parent / "zabiegi.csv"
 
 # Obsługa pozycji menu
-def handle_menu_choice(choice: int) -> bool:
+def handle_menu_choice(choice: int, writer: BatchWriter) -> bool:
     # Wczytaj katalog z bazy SQLite.
     catalog = load_catalog()
     match choice:
@@ -134,9 +137,11 @@ def handle_menu_choice(choice: int) -> bool:
                 "medical_visits": visits,
             }
             try:
-                patient_id = PatientRepository().save_patient(patient)
+                # Zapis idzie przez kolejkę; czekamy na commit paczki, by podać ID.
+                future = writer.submit_future(patient, timeout=5)
+                patient_id = future.result(timeout=10)
                 print(f"\nDodano pacjenta. Jego ID to: {patient_id}")
-            except (KeyError, ValueError, sqlite3.Error) as error:
+            except (KeyError, ValueError, sqlite3.Error, queue.Full, WriterClosedError, TimeoutError) as error:
                 print(f"\nNie udało się dodać pacjenta: {error}")
             input("Naciśnij Enter, aby kontynuować.")
         case 7:
@@ -153,7 +158,7 @@ def handle_menu_choice(choice: int) -> bool:
                 print("\nBrak zapisanych pacjentów.")
             for patient in patients:
                 display_patient(patient)
-            input("Naciśnij Enter, aby kontynuować.")
+            input("\nNaciśnij Enter, aby kontynuować.")
         case 9:
             print("\nRaport pacjentów (wizyty i koszty)")
             rows = ClinicAnalytics().patient_report()
@@ -209,12 +214,12 @@ def handle_menu_choice(choice: int) -> bool:
             ])
             input("\nNaciśnij Enter, aby kontynuować.")
         case 14:
-            print("\nImport pacjentów z pliku JSON")
-            default_path = DATA_DIR / "pacjenci_import.json" # Przykładowe dane, używane jako domyślne w przypadku braku podania nazwy pliku
-            raw_path = input(f"Ścieżka pliku [Enter = data/{default_path.name}]: ").strip()
+            print("\nImport pacjentów z pliku JSON (wielu producentów, zapis wsadowy)")
+            default_path = DATA_DIR / "pacjenci_import.json"
+            raw_path = input(f"Ścieżka pliku [Enter = {default_path.name}]: ").strip()
             try:
                 result = import_patients(raw_path or default_path)
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError) as error:  # JSONDecodeError dziedziczy po ValueError
                 print(f"\nNie udało się wczytać pliku: {error}")
             except sqlite3.Error as error:
                 print(f"\nBłąd bazy danych: {error}")
@@ -224,12 +229,12 @@ def handle_menu_choice(choice: int) -> bool:
                 print(f"Odrzucono przy walidacji: {len(result['rejected'])}")
                 for index, reason in result["rejected"]:
                     print(f"  rekord {index}: {reason}")
-                print(f"Błędy zapisu: {result['failed']} | Ponowienia (blokada bazy): {result['retries']}")
+                print(f"Błędy zapisu: {result['failed']} | ponowienia (blokada bazy): {result['retries']}")
                 for _, reason in result["failed_items"]:
                     print(f"  {reason}")
                 for reason in result["producer_errors"]:
                     print(f"  błąd producenta: {reason}")
-            input("\nNaciśnij Enter, aby kontynuować.")
+            input("Naciśnij Enter, aby kontynuować.")
         case 0 | "q" | "exit":
             print("Zamykanie programu. Do widzenia!")
             return False # Przypisuje wartość False do zmiennej 'running', tym samym kończąc działanie pętli
@@ -269,6 +274,9 @@ def main():
     initialize_schema()
     reminder_worker = VaccinationReminderWorker.from_sqlite()
     reminder_worker.start()
+    # Jeden zapis na całe życie programu; krótki batch_timeout = szybka odpowiedź w menu.
+    writer = BatchWriter(insert_patients, consumers=2, queue_size=100, batch_size=25, batch_timeout=0.05, name="patient-writer")
+    writer.start()
     try:
         running = True
         while running:
@@ -278,8 +286,9 @@ def main():
                 print(f"\n[BŁĄD WĄTKU PRZYPOMNIEŃ] {error}")
             print_menu()
             user_choice = get_int_input("\nWprowadź swój wybór [0-14]: ", 0, 14)
-            running = handle_menu_choice(user_choice)
+            running = handle_menu_choice(user_choice, writer)
     finally:
+        writer.close()  # najpierw opróżnij kolejkę zapisu (wartowniki _STOP)
         reminder_worker.stop()
 
 

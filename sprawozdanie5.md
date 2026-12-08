@@ -257,3 +257,50 @@ Process finished with exit code 0
   * Odpowiedzialność za moduły: `analytics.py`, `worker.py`, `test_worker.py`, `main.py`
   * Zaimplementowane funkcjonalności: Całość funkcjonalności wątków wraz z powiązanymi testami tej funkcjonalności, implementacja w pętli menu CLI.
   * Liczba wykonanych commitów: 1
+
+## 6. Schemat potoku - kto produkuje, kto konsumuje
+ WĄTEK GŁÓWNY (main, menu opcja 14)
+   │  import_patients(): wczytuje JSON, dzieli rekordy round-robin
+   ▼
+ ┌─────────────── ThreadPoolExecutor ───────────────┐
+ │  Producent-0   Producent-1   Producent-2  (3)    │   ← PRODUCENCI
+ │  waliduj → writer.submit(rekord)                 │     (błędne rekordy
+ └───────────────────────┬──────────────────────────┘      → "rejected", nie trafiają dalej)
+                         │ put()  (pełna kolejka = producent CZEKA)
+                         ▼
+              ┌──────────────────────┐
+              │ Queue(maxsize=100)   │   FIFO, ograniczona
+              └──────────┬───────────┘
+                         │ get()
+          ┌──────────────┴──────────────┐
+          ▼                             ▼
+   Konsument-0                    Konsument-1            ← KONSUMENCI (2)
+   zbiera paczkę (25 szt. lub 0.2 s)
+          │                             │
+          └──────────────┬──────────────┘
+                         ▼
+              with RLock:  1 transakcja = 1 paczka
+              (jedno wspólne połączenie, check_same_thread=False)
+                         ▼
+                 SQLite (WAL)  ◄── czyta: VaccinationReminderWorker
+                                   (własne połączenie read-only)
+
+## 7. Schemat - kolejność zamykania wątków
+ import_patients()
+ │
+ 1. Producenci kończą pracę
+ │     pool.future.result() dla każdego, wyjście z bloku ThreadPoolExecutor
+ │     (czeka na wszystkie wątki producentów)
+ │
+ 2. writer.close()
+ │   ├─ a) _closed = True            → nowy submit() dostaje WriterClosedError
+ │   ├─ b) czeka aż _inflight == 0   → producent zablokowany na pełnej kolejce
+ │   │                                  zdąży wrzucić swój element
+ │   ├─ c) put(_STOP) × 2            → po jednym na konsumenta, ZA wszystkimi
+ │   │                                  elementami (FIFO)
+ │   ├─ d) Konsument widzi _STOP:
+ │   │     flush niepełnej paczki → task_done() → return
+ │   ├─ e) join() obu konsumentów
+ │   └─ f) connection.close()        → dopiero gdy żaden konsument już nie pisze
+ │
+ 3. __exit__ woła close() drugi raz → idempotentne, zwraca statystyki
