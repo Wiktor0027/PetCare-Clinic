@@ -9,7 +9,7 @@
 ---
 
 ## 1. Cel i Zakres Inżynierski Zadania
-*
+* Przejście na model bazy danych SQLite.
 
 ---
 

@@ -209,9 +209,9 @@ def handle_menu_choice(choice: int) -> bool:
             ])
             input("\nNaciśnij Enter, aby kontynuować.")
         case 14:
-            print("\nImport pacjentów z pliku JSON (wielu producentów, zapis wsadowy)")
-            default_path = DATA_DIR / "pacjenci_import.json"
-            raw_path = input(f"Ścieżka pliku [Enter = {default_path.name}]: ").strip()
+            print("\nImport pacjentów z pliku JSON")
+            default_path = DATA_DIR / "pacjenci_import.json" # Przykładowe dane, używane jako domyślne w przypadku braku podania nazwy pliku
+            raw_path = input(f"Ścieżka pliku [Enter = data/{default_path.name}]: ").strip()
             try:
                 result = import_patients(raw_path or default_path)
             except (OSError, ValueError) as error:
