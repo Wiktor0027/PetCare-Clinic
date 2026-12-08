@@ -1,5 +1,6 @@
 """Wątek przypominający o nadchodzących i zaległych wizytach."""
 
+import logging
 import queue
 import sqlite3
 import threading
@@ -7,6 +8,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from sqlite_storage import DEFAULT_DB_PATH
+
+logger = logging.getLogger("petcare.worker")
 
 
 class VaccinationReminderWorker(threading.Thread):
@@ -17,6 +20,8 @@ class VaccinationReminderWorker(threading.Thread):
         reminder_days=7,
         today_provider=date.today,
         db_path=None,
+        max_pending=1000,
+        max_errors=100,
     ):
         super().__init__(name="vaccination-reminder-worker", daemon=True)
         if interval <= 0:
@@ -32,8 +37,11 @@ class VaccinationReminderWorker(threading.Thread):
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._reported_visit_ids = set()
-        self.reminders = queue.Queue()
-        self.errors = queue.Queue()
+        # Kolejki są ograniczone: nieodebrane przypomnienia/błędy nie rosną w nieskończoność.
+        self.reminders = queue.Queue(maxsize=max_pending)
+        self.errors = queue.Queue(maxsize=max_errors)
+        self._error_count = 0
+        self.last_error = None
 
         if db_path is not None:
             self._snapshot_provider = self._sqlite_snapshot_provider(db_path)
@@ -128,11 +136,17 @@ class VaccinationReminderWorker(threading.Thread):
             }
 
             # Sprawdzenie i oznaczenie ID są atomowe względem innych skanów.
+            # put_nowait: blokujące put pod zamkiem zawiesiłoby wszystkie skany.
             with self._lock:
                 if visit_id in self._reported_visit_ids:
                     continue
+                try:
+                    self.reminders.put_nowait(reminder)
+                except queue.Full:
+                    # Kolejka pełna: NIE oznaczamy wizyty jako zgłoszonej,
+                    # więc przypomnienie wróci przy następnym skanie (bez utraty).
+                    continue
                 self._reported_visit_ids.add(visit_id)
-                self.reminders.put(reminder)
             new_reminders += 1
 
         return new_reminders
@@ -146,13 +160,59 @@ class VaccinationReminderWorker(threading.Thread):
             except queue.Empty:
                 return items
 
+    @property
+    def error_count(self):
+        with self._lock:
+            return self._error_count
+
+    def drain_errors(self):
+        """Odbierz błędy zgłoszone przez wątek tła (do pokazania użytkownikowi)."""
+        items = []
+        while True:
+            try:
+                items.append(self.errors.get_nowait())
+            except queue.Empty:
+                return items
+
+    def _report_error(self, error):
+        """Zapisz błąd w logu i w ograniczonej kolejce (najstarszy wypada pierwszy)."""
+        with self._lock:
+            self._error_count += 1
+            self.last_error = error
+        logger.error("Błąd skanowania przypomnień: %r", error)
+        while True:
+            try:
+                self.errors.put_nowait(error)
+                return
+            except queue.Full:
+                try:
+                    self.errors.get_nowait()
+                except queue.Empty:
+                    pass
+
     def run(self):
+        # Zewnętrzna pętla: nawet błąd poza scan_once (np. w raportowaniu)
+        # nie zabija wątku - wątek tła nie może umrzeć po cichu.
+        while not self._stop_event.is_set():
+            try:
+                self._run_loop()
+            except Exception:
+                logger.exception("Wątek przypomnień: nieoczekiwany błąd, restart pętli")
+                if self._stop_event.wait(min(self.interval, 1.0)):
+                    break
+
+    def _run_loop(self):
+        failures = 0
         while not self._stop_event.is_set():
             try:
                 self.scan_once()
-            except Exception as error:
-                self.errors.put(error)
-            if self._stop_event.wait(self.interval):
+                failures = 0
+            except Exception as error:  # np. "database is locked" - przeczekaj i spróbuj znów
+                failures += 1
+                self._report_error(error)
+            # Przy kolejnych porażkach wydłużamy przerwę (max 8x interwał).
+            delay = self.interval * min(2 ** max(failures - 1, 0), 8)
+            if self._stop_event.wait(delay):
                 break
 
     def stop(self):

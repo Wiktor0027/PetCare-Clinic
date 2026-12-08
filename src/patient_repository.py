@@ -8,6 +8,32 @@ from database import (
 )
 
 
+def insert_patients(connection, patients):
+    """Wstaw pacjentów i ich wizyty na podanym połączeniu (bez commitu).
+
+    Transakcją zarządza wywołujący (``with connection``), dzięki czemu tę samą
+    logikę współdzielą repozytorium i wsadowy zapis z write_pipeline.
+    """
+    patient_ids = []
+    for patient in patients:
+        cursor = connection.execute(
+            "INSERT INTO patients (name, species, owner_phone) VALUES (?, ?, ?)",
+            (patient["name"], patient["species"], patient["owner_phone"]),
+        )
+        patient_id = cursor.lastrowid
+        patient_ids.append(patient_id)
+        connection.executemany("""
+            INSERT INTO medical_visits
+                (patient_id, visit_date, diagnosis, cost_pln, is_completed)
+            VALUES (?, ?, ?, ?, ?)
+        """, [
+            (patient_id, visit["visit_date"], visit["diagnosis"],
+             visit["cost_pln"], int(visit["is_completed"]))
+            for visit in patient.get("medical_visits", [])
+        ])
+    return patient_ids
+
+
 class PatientRepository:
     def __init__(self, db_path=DEFAULT_DB_PATH, legacy_path=LEGACY_JSON_PATH):
         self.db_path = db_path
@@ -22,24 +48,7 @@ class PatientRepository:
         connection = get_connection(self.db_path)
         try:
             with connection:
-                patient_ids = []
-                for patient in patients:
-                    cursor = connection.execute(
-                        "INSERT INTO patients (name, species, owner_phone) VALUES (?, ?, ?)",
-                        (patient["name"], patient["species"], patient["owner_phone"]),
-                    )
-                    patient_id = cursor.lastrowid
-                    patient_ids.append(patient_id)
-                    connection.executemany("""
-                        INSERT INTO medical_visits
-                            (patient_id, visit_date, diagnosis, cost_pln, is_completed)
-                        VALUES (?, ?, ?, ?, ?)
-                    """, [
-                        (patient_id, visit["visit_date"], visit["diagnosis"],
-                         visit["cost_pln"], int(visit["is_completed"]))
-                        for visit in patient.get("medical_visits", [])
-                    ])
-            return patient_ids
+                return insert_patients(connection, patients)
         finally:
             connection.close()
 

@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+import sqlite3
 import tempfile
 import time
 from pathlib import Path
@@ -90,11 +91,52 @@ def test_sqlite_source_and_background_start_stop():
         assert not worker.is_alive()
 
 
+def test_thread_survives_errors_and_reports_them():
+    today = date(2026, 12, 1)
+    calls = []
+    row = {"visit_id": 1, "patient_id": 1, "name": "Burek", "species": "Pies",
+           "visit_date": today.isoformat(), "diagnosis": "Szczepienie", "is_completed": False}
+
+    def flaky_snapshot():
+        calls.append(1)
+        if len(calls) <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return [row]
+
+    worker = VaccinationReminderWorker(
+        flaky_snapshot, interval=0.01, today_provider=lambda: today, max_errors=1
+    )
+    worker.start()
+    reminder = worker.reminders.get(timeout=2)  # po dwóch awariach wątek nadal działa
+    assert reminder["visit_id"] == 1
+    assert worker.is_alive()
+    assert worker.error_count == 2
+    assert worker.errors.qsize() == 1  # kolejka błędów jest ograniczona (maxsize=1)
+    assert "locked" in str(worker.drain_errors()[0])
+    worker.stop()
+    assert not worker.is_alive()
+
+
+def test_bounded_reminder_queue_loses_nothing():
+    today = date(2026, 12, 1)
+    snapshot = [{"visit_id": i, "patient_id": i, "name": f"P{i}", "species": "Kot",
+                 "visit_date": today.isoformat(), "diagnosis": "Kontrola",
+                 "is_completed": False} for i in range(1, 6)]
+    worker = VaccinationReminderWorker(snapshot, today_provider=lambda: today, max_pending=2)
+    seen = set()
+    for _ in range(5):
+        worker.scan_once()
+        seen |= {item["visit_id"] for item in worker.drain_alerts()}
+    assert seen == {1, 2, 3, 4, 5}
+
+
 if __name__ == "__main__":
     tests = [
         test_scans_due_visits_and_deduplicates_alerts,
         test_lock_prevents_duplicate_alerts_during_parallel_scans,
         test_sqlite_source_and_background_start_stop,
+        test_thread_survives_errors_and_reports_them,
+        test_bounded_reminder_queue_loses_nothing,
     ]
     for test in tests:
         test()

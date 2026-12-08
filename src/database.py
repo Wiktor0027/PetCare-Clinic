@@ -6,10 +6,18 @@ from pathlib import Path
 from sqlite_storage import DEFAULT_DB_PATH, LEGACY_JSON_PATH, initialize_database
 
 
-def get_connection(db_path=DEFAULT_DB_PATH):
-    """Otwórz bazę z włączonymi kluczami obcymi i wierszami dostępnymi po nazwie."""
+def get_connection(db_path=DEFAULT_DB_PATH, *, check_same_thread=True, timeout=5.0):
+    """Otwórz bazę z włączonymi kluczami obcymi i wierszami dostępnymi po nazwie.
+
+    check_same_thread=False pozwala współdzielić połączenie między wątkami -
+    wtedy każdy dostęp MUSI być chroniony zamkiem (patrz write_pipeline.BatchWriter).
+    timeout to czas oczekiwania na zwolnienie blokady (busy_timeout), zanim
+    SQLite zgłosi "database is locked".
+    """
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(db_path)
+    connection = sqlite3.connect(
+        db_path, timeout=timeout, check_same_thread=check_same_thread
+    )
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
@@ -20,6 +28,13 @@ def initialize_schema(db_path=DEFAULT_DB_PATH, legacy_path=LEGACY_JSON_PATH):
     initialize_database(db_path, legacy_path)
     connection = get_connection(db_path)
     try:
+        # WAL: czytelnicy (np. wątek przypomnień) nie blokują zapisującego i odwrotnie.
+        # Tryb jest trwały w pliku bazy; na nietypowych systemach plików go pomijamy.
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.DatabaseError:
+            pass
         with connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS patients (

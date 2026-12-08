@@ -1,0 +1,11 @@
+{
+    "patients": [
+        {"name": "Azor", "species": "Pies", "owner_phone": "500100200",
+         "medical_visits": [{"visit_date": "2026-12-10", "diagnosis": "Szczepienie", "cost_pln": 90, "is_completed": false}]},
+        {"name": "Filemon", "species": "Kot", "owner_phone": "500100201", "medical_visits": []},
+        {"name": "Chomik", "species": "Gryzon", "owner_phone": "500100202",
+         "medical_visits": [{"visit_date": "2026-11-02", "diagnosis": "Kontrola", "cost_pln": 45.5, "is_completed": true}]},
+        {"name": "Papuga", "species": "Ptak", "owner_phone": "500100203", "medical_visits": []},
+        {"name": "", "species": "Kot", "owner_phone": "500100204", "medical_visits": []}
+    ]
+}

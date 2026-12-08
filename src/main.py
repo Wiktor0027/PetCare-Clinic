@@ -1,5 +1,6 @@
 from pathlib import Path
 from datetime import date
+import logging
 import sqlite3
 
 from services import display_items
@@ -15,6 +16,7 @@ from patient_repository import PatientRepository, display_patient
 from analytics import ClinicAnalytics, format_table
 from database import initialize_schema
 from worker import VaccinationReminderWorker
+from patient_import import import_patients
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 EXPORT_PATH = Path(__file__).resolve().parent / "zabiegi.csv"
@@ -206,11 +208,33 @@ def handle_menu_choice(choice: int) -> bool:
                 ("avg_price", "Śr. cena", 10), ("avg_duration", "Śr. czas", 9),
             ])
             input("\nNaciśnij Enter, aby kontynuować.")
+        case 14:
+            print("\nImport pacjentów z pliku JSON (wielu producentów, zapis wsadowy)")
+            default_path = DATA_DIR / "pacjenci_import.json"
+            raw_path = input(f"Ścieżka pliku [Enter = {default_path.name}]: ").strip()
+            try:
+                result = import_patients(raw_path or default_path)
+            except (OSError, ValueError) as error:
+                print(f"\nNie udało się wczytać pliku: {error}")
+            except sqlite3.Error as error:
+                print(f"\nBłąd bazy danych: {error}")
+            else:
+                print(f"\nRekordów w pliku: {result['total']}")
+                print(f"Zapisano w bazie: {result['written']}")
+                print(f"Odrzucono przy walidacji: {len(result['rejected'])}")
+                for index, reason in result["rejected"]:
+                    print(f"  rekord {index}: {reason}")
+                print(f"Błędy zapisu: {result['failed']} | Ponowienia (blokada bazy): {result['retries']}")
+                for _, reason in result["failed_items"]:
+                    print(f"  {reason}")
+                for reason in result["producer_errors"]:
+                    print(f"  błąd producenta: {reason}")
+            input("\nNaciśnij Enter, aby kontynuować.")
         case 0 | "q" | "exit":
             print("Zamykanie programu. Do widzenia!")
             return False # Przypisuje wartość False do zmiennej 'running', tym samym kończąc działanie pętli
         case _:
-            print("Błąd: Wybierz wartość pomiędzy 0 a 13.")
+            print("Błąd: Wybierz wartość pomiędzy 0 a 14.")
     return True # Przypisuje wartość True do zmiennej 'running', kontynuując działanie pętli
 
 # Wyświetlenie menu
@@ -231,10 +255,17 @@ def print_menu():
     print("11. Przychód miesięczny")
     print("12. Top pacjenci według kosztów")
     print("13. Statystyki katalogu zabiegów")
+    print("14. Importuj pacjentów z pliku JSON")
     print("0. Wyjście z programu")
     print("-" * 40)
 
 def main():
+    # Logi wątków tła idą do pliku, żeby nie psuły interfejsu konsolowego.
+    logging.basicConfig(
+        filename=Path(__file__).resolve().parent / "petcare.log",
+        level=logging.INFO,
+        format="%(asctime)s %(threadName)s %(levelname)s %(message)s",
+    )
     initialize_schema()
     reminder_worker = VaccinationReminderWorker.from_sqlite()
     reminder_worker.start()
@@ -243,8 +274,10 @@ def main():
         while running:
             for reminder in reminder_worker.drain_alerts():
                 print(f"\n[PRZYPOMNIENIE] {reminder['message']}")
+            for error in reminder_worker.drain_errors():
+                print(f"\n[BŁĄD WĄTKU PRZYPOMNIEŃ] {error}")
             print_menu()
-            user_choice = get_int_input("\nWprowadź swój wybór [0-13]: ", 0, 13)
+            user_choice = get_int_input("\nWprowadź swój wybór [0-14]: ", 0, 14)
             running = handle_menu_choice(user_choice)
     finally:
         reminder_worker.stop()
