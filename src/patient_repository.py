@@ -84,6 +84,7 @@ class PatientRepository:
                 ORDER BY p.patient_id, v.visit_id
             """).fetchall()
             patients = {}
+            visits_by_patient: dict[int, list] = {}
             for row in rows:
                 patient_id = row["patient_id"]
                 if patient_id not in patients:
@@ -92,10 +93,9 @@ class PatientRepository:
                         "name": row["name"],
                         "species": row["species"],
                         "owner_phone": row["owner_phone"],
-                        "medical_visits": [],
                     }
                 if row["visit_id"] is not None:
-                    patients[patient_id]["medical_visits"].append({
+                    visits_by_patient.setdefault(patient_id, []).append({
                         "visit_id": row["visit_id"],
                         "patient_id": patient_id,
                         "visit_date": row["visit_date"],
@@ -103,6 +103,8 @@ class PatientRepository:
                         "cost_pln": row["cost_pln"],
                         "is_completed": row["is_completed"],
                     })
+            for patient_id, patient in patients.items():
+                patient["medical_visits"] = visits_by_patient.get(patient_id, [])
             return list(patients.values())
         finally:
             connection.close()

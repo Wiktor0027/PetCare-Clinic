@@ -56,5 +56,13 @@ def initialize_schema(db_path=DEFAULT_DB_PATH, legacy_path=LEGACY_JSON_PATH):
                         ON DELETE CASCADE
                 )
             """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_medical_visits_patient_id
+                ON medical_visits(patient_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_medical_visits_visit_date
+                ON medical_visits(visit_date)
+            """)
     finally:
         connection.close()

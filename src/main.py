@@ -17,7 +17,7 @@ from patient_repository import PatientRepository, display_patient
 from analytics import ClinicAnalytics, format_table
 from database import initialize_schema
 from worker import VaccinationReminderWorker
-from patient_import import import_patients
+from patient_import import PatientImportJob
 from patient_repository import insert_patients
 from write_pipeline import BatchWriter, WriterClosedError
 
@@ -25,7 +25,12 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 EXPORT_PATH = Path(__file__).resolve().parent / "zabiegi.csv"
 
 # Obsługa pozycji menu
-def handle_menu_choice(choice: int, writer: BatchWriter) -> bool:
+def handle_menu_choice(
+    choice: int,
+    writer: BatchWriter,
+    import_results: queue.Queue,
+    import_jobs: set,
+) -> bool:
     # Wczytaj katalog z bazy SQLite.
     catalog = load_catalog()
     match choice:
@@ -94,6 +99,7 @@ def handle_menu_choice(choice: int, writer: BatchWriter) -> bool:
             print("\nPomyślnie wyeksportowano bazę danych zabiegów do pliku CSV.")
             input("Naciśnij Enter, aby kontynuować.")
         case 6:
+
             print("\nRejestracja pacjenta")
             name = input("Imię pacjenta: ").strip()
             while not get_non_empty_string(name):
@@ -214,32 +220,27 @@ def handle_menu_choice(choice: int, writer: BatchWriter) -> bool:
             ])
             input("\nNaciśnij Enter, aby kontynuować.")
         case 14:
-            print("\nImport pacjentów z pliku JSON (wielu producentów, zapis wsadowy)")
+            print("\nImport pacjentów z pliku JSON (uruchomienie w tle)")
             default_path = DATA_DIR / "pacjenci_import.json"
             raw_path = input(f"Ścieżka pliku [Enter = {default_path.name}]: ").strip()
-            try:
-                result = import_patients(raw_path or default_path)
-            except (OSError, ValueError) as error:  # JSONDecodeError dziedziczy po ValueError
-                print(f"\nNie udało się wczytać pliku: {error}")
-            except sqlite3.Error as error:
-                print(f"\nBłąd bazy danych: {error}")
-            else:
-                print(f"\nRekordów w pliku: {result['total']}")
-                print(f"Zapisano w bazie: {result['written']}")
-                print(f"Odrzucono przy walidacji: {len(result['rejected'])}")
-                for index, reason in result["rejected"]:
-                    print(f"  rekord {index}: {reason}")
-                print(f"Błędy zapisu: {result['failed']} | ponowienia (blokada bazy): {result['retries']}")
-                for _, reason in result["failed_items"]:
-                    print(f"  {reason}")
-                for reason in result["producer_errors"]:
-                    print(f"  błąd producenta: {reason}")
-            input("Naciśnij Enter, aby kontynuować.")
+            job = PatientImportJob(raw_path or default_path, import_results)
+            import_jobs.add(job)
+            job.start()
+            print("Import działa w tle. Możesz dalej korzystać z menu.")
+        case 15:
+            print("\nPlany zapytań SQLite dla historii wizyt")
+            plans = ClinicAnalytics().index_query_plan_report()
+            for key, title in (("patient_id", "Wyszukiwanie po patient_id"),
+                               ("visit_date", "Filtrowanie po visit_date")):
+                print(f"\n{title}:")
+                for row in plans[key]:
+                    print(f"  {row['detail']}")
+            input("\nNaciśnij Enter, aby kontynuować.")
         case 0 | "q" | "exit":
             print("Zamykanie programu. Do widzenia!")
             return False # Przypisuje wartość False do zmiennej 'running', tym samym kończąc działanie pętli
         case _:
-            print("Błąd: Wybierz wartość pomiędzy 0 a 14.")
+            print("Błąd: Wybierz wartość pomiędzy 0 a 15.")
     return True # Przypisuje wartość True do zmiennej 'running', kontynuując działanie pętli
 
 # Wyświetlenie menu
@@ -261,8 +262,29 @@ def print_menu():
     print("12. Top pacjenci według kosztów")
     print("13. Statystyki katalogu zabiegów")
     print("14. Importuj pacjentów z pliku JSON")
+    print("15. Pokaż plany zapytań indeksów SQLite")
     print("0. Wyjście z programu")
     print("-" * 40)
+
+
+def show_import_result(outcome):
+    """Wyświetla wynik importu przekazany przez wątek tła."""
+    if outcome["error"] is not None:
+        print(f"\nNie udało się zaimportować pliku {outcome['path']}: {outcome['error']}")
+        return
+
+    result = outcome["result"]
+    print(f"\nImport zakończony: {outcome['path']}")
+    print(f"Rekordów w pliku: {result['total']}")
+    print(f"Zapisano w bazie: {result['written']}")
+    print(f"Odrzucono przy walidacji: {len(result['rejected'])}")
+    for index, reason in result["rejected"]:
+        print(f"  rekord {index}: {reason}")
+    print(f"Błędy zapisu: {result['failed']} | ponowienia (blokada bazy): {result['retries']}")
+    for _, reason in result["failed_items"]:
+        print(f"  {reason}")
+    for reason in result["producer_errors"]:
+        print(f"  błąd producenta: {reason}")
 
 def main():
     # Logi wątków tła idą do pliku, żeby nie psuły interfejsu konsolowego.
@@ -277,17 +299,30 @@ def main():
     # Jeden zapis na całe życie programu; krótki batch_timeout = szybka odpowiedź w menu.
     writer = BatchWriter(insert_patients, consumers=2, queue_size=100, batch_size=25, batch_timeout=0.05, name="patient-writer")
     writer.start()
+    import_results = queue.Queue()
+    import_jobs = set()
     try:
         running = True
         while running:
+            while True:
+                try:
+                    show_import_result(import_results.get_nowait())
+                except queue.Empty:
+                    break
+            import_jobs = {job for job in import_jobs if job.is_alive()}
             for reminder in reminder_worker.drain_alerts():
                 print(f"\n[PRZYPOMNIENIE] {reminder['message']}")
-            for error in reminder_worker.drain_errors():
-                print(f"\n[BŁĄD WĄTKU PRZYPOMNIEŃ] {error}")
             print_menu()
-            user_choice = get_int_input("\nWprowadź swój wybór [0-14]: ", 0, 14)
-            running = handle_menu_choice(user_choice, writer)
+            user_choice = get_int_input("\nWprowadź swój wybór [0-15]: ", 0, 15)
+            running = handle_menu_choice(user_choice, writer, import_results, import_jobs)
     finally:
+        for job in import_jobs:
+            job.join()
+        while True:
+            try:
+                show_import_result(import_results.get_nowait())
+            except queue.Empty:
+                break
         writer.close()  # najpierw opróżnij kolejkę zapisu (wartowniki _STOP)
         reminder_worker.stop()
 

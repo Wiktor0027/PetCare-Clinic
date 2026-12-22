@@ -108,6 +108,20 @@ class ClinicAnalytics:
             LIMIT ?
         """, (int(limit),))
 
+    def index_query_plan_report(self):
+        """Pokaż plany SQLite dla wyszukiwania po pacjencie i dacie wizyty."""
+        return {
+            "patient_id": self._query("""
+                EXPLAIN QUERY PLAN
+                SELECT visit_id FROM medical_visits WHERE patient_id = ?
+            """, (1,)),
+            "visit_date": self._query("""
+                EXPLAIN QUERY PLAN
+                SELECT visit_id FROM medical_visits
+                WHERE visit_date >= ? AND visit_date <= ?
+            """, ("2000-01-01", "2099-12-31")),
+        }
+
     def treatment_category_report(self, min_count=0):
         """Katalog zabiegów per kategoria (JOIN categories + GROUP BY).
 
